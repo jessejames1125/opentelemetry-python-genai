@@ -345,25 +345,50 @@ class UserSpeechInvocation(GenAIInvocation):
             self.span.set_attributes(attributes)
 
 
-def _build_realtime_session_attributes(
+def _emit_realtime_session_event(
+    logger: Logger,
+    event_name: str,
+    severity_number: SeverityNumber,
     provider: str,
     *,
     request_model: str | None = None,
     realtime_session_id: str | None = None,
     server_address: str | None = None,
     server_port: int | None = None,
-    error_type: str | None = None,
-) -> dict[str, AttributeValue]:
-    """Build attributes for realtime session started/ended events."""
-    optional_attrs = (
+    error: Error | BaseException | None = None,
+    error_type_resolver: ErrorTypeResolver | None = None,
+    context: Context | None = None,
+) -> None:
+    """Emit a realtime session lifecycle event when the logger is enabled."""
+    ctx = context if context is not None else get_current()
+    if not logger.enabled(
+        context=ctx,
+        severity_number=severity_number,
+        event_name=event_name,
+    ):
+        return
+    resolved_error_type: str | None = None
+    if error is not None:
+        if isinstance(error, BaseException):
+            error = Error.from_exception(error, error_type_resolver)
+        resolved_error_type = error.type
+    optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
         (GenAI.GEN_AI_PROVIDER_NAME, provider),
         (GenAI.GEN_AI_REQUEST_MODEL, request_model),
         (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
         (server_attributes.SERVER_ADDRESS, server_address),
         (server_attributes.SERVER_PORT, server_port),
-        (error_attributes.ERROR_TYPE, error_type),
+        (error_attributes.ERROR_TYPE, resolved_error_type),
     )
-    return {k: v for k, v in optional_attrs if v is not None}
+    attributes = {k: v for k, v in optional_attrs if v is not None}
+    logger.emit(
+        LogRecord(
+            event_name=event_name,
+            severity_number=severity_number,
+            attributes=attributes,
+            context=ctx,
+        )
+    )
 
 
 def emit_realtime_session_started_event(
@@ -384,27 +409,16 @@ def emit_realtime_session_started_event(
     ``gen_ai.request.model``, ``gen_ai.realtime_session.id``,
     ``server.address``, and ``server.port``.
     """
-    ctx = context if context is not None else get_current()
-    if not logger.enabled(
-        context=ctx,
-        severity_number=SeverityNumber.INFO,
-        event_name=_REALTIME_SESSION_STARTED_EVENT_NAME,
-    ):
-        return
-    attributes = _build_realtime_session_attributes(
+    _emit_realtime_session_event(
+        logger,
+        _REALTIME_SESSION_STARTED_EVENT_NAME,
+        SeverityNumber.INFO,
         provider,
         request_model=request_model,
         realtime_session_id=realtime_session_id,
         server_address=server_address,
         server_port=server_port,
-    )
-    logger.emit(
-        LogRecord(
-            event_name=_REALTIME_SESSION_STARTED_EVENT_NAME,
-            severity_number=SeverityNumber.INFO,
-            attributes=attributes,
-            context=ctx,
-        )
+        context=context,
     )
 
 
@@ -430,34 +444,19 @@ def emit_realtime_session_ended_event(
     ``server.address``, ``server.port``, and ``error.type`` (resolved from
     ``error``).
     """
-    ctx = context if context is not None else get_current()
     severity = (
         SeverityNumber.WARN if error is not None else SeverityNumber.INFO
     )
-    if not logger.enabled(
-        context=ctx,
-        severity_number=severity,
-        event_name=_REALTIME_SESSION_ENDED_EVENT_NAME,
-    ):
-        return
-    resolved_error_type: str | None = None
-    if error is not None:
-        if isinstance(error, BaseException):
-            error = Error.from_exception(error, error_type_resolver)
-        resolved_error_type = error.type
-    attributes = _build_realtime_session_attributes(
+    _emit_realtime_session_event(
+        logger,
+        _REALTIME_SESSION_ENDED_EVENT_NAME,
+        severity,
         provider,
         request_model=request_model,
         realtime_session_id=realtime_session_id,
         server_address=server_address,
         server_port=server_port,
-        error_type=resolved_error_type,
-    )
-    logger.emit(
-        LogRecord(
-            event_name=_REALTIME_SESSION_ENDED_EVENT_NAME,
-            severity_number=severity,
-            attributes=attributes,
-            context=ctx,
-        )
+        error=error,
+        error_type_resolver=error_type_resolver,
+        context=context,
     )
