@@ -166,7 +166,7 @@ class LiveScenario(Scenario):
                     "responseTokenCount": 18,
                     "cachedContentTokenCount": 10,
                     "thoughtsTokenCount": 4,
-                    "totalTokenCount": 48,
+                    "totalTokenCount": 52,
                     "promptTokensDetails": [
                         {"modality": "AUDIO", "tokenCount": 24},
                         {"modality": "TEXT", "tokenCount": 6},
@@ -237,7 +237,7 @@ class LiveScenario(Scenario):
         assert _attr(inf_span, "gen_ai.request.reasoning.level") == "HIGH"
         assert _attr(inf_span, "gen_ai.realtime_session.id")
         assert _attr(inf_span, "gen_ai.usage.input_tokens") == 30
-        assert _attr(inf_span, "gen_ai.usage.output_tokens") == 18
+        assert _attr(inf_span, "gen_ai.usage.output_tokens") == 22
         assert _attr(inf_span, "gen_ai.usage.cache_read.input_tokens") == 10
         assert _attr(inf_span, "gen_ai.usage.reasoning.output_tokens") == 4
         assert _attr(inf_span, "gen_ai.usage.audio.input_tokens") == 24

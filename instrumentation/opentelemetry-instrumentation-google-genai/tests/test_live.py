@@ -3099,6 +3099,75 @@ async def test_live_vertex_output_tokens_include_thoughts(
 
 
 @pytest.mark.asyncio
+async def test_live_developer_api_output_tokens_include_thoughts(
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "Gemini API answer with reasoning"}
+                        ],
+                    },
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "responseTokenCount": 18,
+                    "thoughtsTokenCount": 4,
+                    "totalTokenCount": 32,
+                },
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(
+                api_key="test-gemini-api-key",
+                vertexai=False,
+            )
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = dict(span.attributes)
+    assert (
+        attrs[GenAI.GEN_AI_PROVIDER_NAME]
+        == GenAI.GenAiProviderNameValues.GCP_GEMINI.value
+    )
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 22
+    assert attrs["gen_ai.usage.reasoning.output_tokens"] == 4
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is None or not any(
+        m.name == "gen_ai.client.token.usage"
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for m in sm.metrics
+    )
+
+
+@pytest.mark.asyncio
 async def test_live_prewrite_suspended_send_failure_not_committed_on_inbound_frame(
     span_exporter,
     log_exporter,

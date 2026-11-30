@@ -842,7 +842,6 @@ class _LiveSessionTracker:
         self.session = session
         self._telemetry_handler = telemetry_handler
         self.provider = provider
-        self.is_vertex = is_vertex
         self.request_model = request_model
         self.realtime_session_id = realtime_session_id
         self.server_address = server_address
@@ -2365,12 +2364,11 @@ class _LiveSessionTracker:
                 invocation.thinking_tokens = thoughts_tokens
 
             if usage.response_token_count is not None:
-                # On Vertex Live, google-genai maps wire `candidatesTokenCount`
-                # (which excludes reasoning tokens) to `response_token_count`.
-                invocation.output_tokens = (
-                    usage.response_token_count + (thoughts_tokens or 0)
-                    if self.is_vertex
-                    else usage.response_token_count
+                # Both Gemini Developer API (`responseTokenCount`) and Vertex
+                # Live (`candidatesTokenCount`) exclude reasoning tokens;
+                # `output_tokens` is the full output count including reasoning.
+                invocation.output_tokens = usage.response_token_count + (
+                    thoughts_tokens or 0
                 )
             elif thoughts_tokens is not None:
                 invocation.output_tokens = thoughts_tokens
