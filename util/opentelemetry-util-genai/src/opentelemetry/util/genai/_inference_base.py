@@ -465,7 +465,10 @@ class _BaseInferenceInvocation(GenAIInvocation):
                 GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
                 data.usage_reasoning_output_tokens or None,
             ),
-            (_GEN_AI_USAGE_TEXT_INPUT_TOKENS, data.usage_text_input_tokens or None),
+            (
+                _GEN_AI_USAGE_TEXT_INPUT_TOKENS,
+                data.usage_text_input_tokens or None,
+            ),
             (
                 _GEN_AI_USAGE_IMAGE_INPUT_TOKENS,
                 data.usage_image_input_tokens or None,
