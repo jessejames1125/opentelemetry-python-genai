@@ -331,7 +331,6 @@ class _LiveSessionTracker:
     def __init__(
         self,
         *,
-        session: AsyncSession,
         telemetry_handler: TelemetryHandler,
         provider: str,
         is_vertex: bool,
@@ -342,14 +341,12 @@ class _LiveSessionTracker:
         config: LiveConnectConfigOrDict | None,
         caller_context: Context,
     ) -> None:
-        self.session = session
         self._telemetry_handler = telemetry_handler
         self.provider = provider
         self.request_model = request_model
         self.realtime_session_id = realtime_session_id
         self.server_address = server_address
         self.server_port = server_port
-        self.config = config
         self.caller_context = caller_context
 
         self.output_type = _resolve_output_type(config, is_vertex)
@@ -380,65 +377,34 @@ class _LiveSessionTracker:
         )
         self._active_gen: _ActiveGeneration | None = None
         self._speech_invocation: UserSpeechInvocation | None = None
-        self._awaiting_post_tool_call_turn_complete: bool = False
-        self._awaiting_post_interrupted_turn_complete: bool = False
+        self._awaiting_trailing_turn_complete: bool = False
         self._session_finalized: bool = False
         self.terminal_error: BaseException | None = None
 
+        # Raw system instructions / tool definitions are parsed lazily only
+        # when a generation actually captures content.
+        self._raw_system_instruction = cast(
+            ContentUnion | ContentUnionDict | None,
+            _get_live_config_field(config, "system_instruction"),
+        )
+        self._raw_tools = cast(
+            ToolListUnion | ToolListUnionDict | None,
+            _get_live_config_field(config, "tools"),
+        )
         self.system_instruction: list[SystemInstructionPart] = []
         self.tool_definitions: list[ToolDefinition] = []
-        self._raw_system_instruction: (
-            ContentUnion | ContentUnionDict | None
-        ) = None
-        self._system_instruction_extracted: bool = False
-        self._raw_tools: ToolListUnion | ToolListUnionDict | None = None
-        self._tool_definitions_extracted: bool = False
-        self._config_initialized: bool = False
-        if self._should_capture_content():
-            self._ensure_context_extracted()
+        self._system_instruction_dirty: bool = True
+        self._tool_definitions_dirty: bool = True
 
-    def _should_capture_content(self) -> bool:
-        if self._active_gen is not None:
-            return self._active_gen.invocation.should_capture_content
-        return self._telemetry_handler.should_capture_content()
-
-    def _ensure_context_extracted(self) -> None:
-        if not self._config_initialized:
-            self._config_initialized = True
-            if not self._system_instruction_extracted and (
-                self._raw_system_instruction is None
-            ):
-                sys_inst = _get_live_config_field(
-                    self.config, "system_instruction"
-                )
-                if sys_inst is not None:
-                    self._raw_system_instruction = cast(
-                        ContentUnion | ContentUnionDict, sys_inst
-                    )
-            if (
-                not self._tool_definitions_extracted
-                and self._raw_tools is None
-            ):
-                tools = _get_live_config_field(self.config, "tools")
-                if tools is not None:
-                    self._raw_tools = cast(
-                        ToolListUnion | ToolListUnionDict, tools
-                    )
-
-        if not self._system_instruction_extracted:
-            self._system_instruction_extracted = True
-            self.system_instruction = (
-                _extract_system_instruction(self._raw_system_instruction)
-                if self._raw_system_instruction is not None
-                else []
+    def _refresh_context(self) -> None:
+        if self._system_instruction_dirty:
+            self._system_instruction_dirty = False
+            self.system_instruction = _extract_system_instruction(
+                self._raw_system_instruction
             )
-        if not self._tool_definitions_extracted:
-            self._tool_definitions_extracted = True
-            self.tool_definitions = (
-                _extract_tool_definitions(self._raw_tools)
-                if self._raw_tools is not None
-                else []
-            )
+        if self._tool_definitions_dirty:
+            self._tool_definitions_dirty = False
+            self.tool_definitions = _extract_tool_definitions(self._raw_tools)
 
     def _append_pending_input_transcript(self, text: str) -> None:
         if (
@@ -511,36 +477,18 @@ class _LiveSessionTracker:
         system_instruction: ContentUnion | ContentUnionDict | None = None,
         tools: ToolListUnion | ToolListUnionDict | None = None,
     ) -> None:
-        if self._session_finalized or (
-            system_instruction is None and tools is None
-        ):
+        if self._session_finalized:
             return
-        capture_content = self._should_capture_content()
-        if capture_content:
-            self._ensure_context_extracted()
         if system_instruction is not None:
             self._raw_system_instruction = system_instruction
-            if capture_content:
-                self.system_instruction = _extract_system_instruction(
-                    system_instruction
-                )
-                self._system_instruction_extracted = True
-            else:
-                self.system_instruction = []
-                self._system_instruction_extracted = False
+            self._system_instruction_dirty = True
         if tools is not None:
             self._raw_tools = tools
-            if capture_content:
-                self.tool_definitions = _extract_tool_definitions(tools)
-                self._tool_definitions_extracted = True
-            else:
-                self.tool_definitions = []
-                self._tool_definitions_extracted = False
+            self._tool_definitions_dirty = True
 
     def ensure_active_generation(self) -> _ActiveGeneration:
         if self._active_gen is None:
-            self._awaiting_post_tool_call_turn_complete = False
-            self._awaiting_post_interrupted_turn_complete = False
+            self._awaiting_trailing_turn_complete = False
             invocation = self._telemetry_handler.realtime_inference(
                 self.provider,
                 request_model=self.request_model,
@@ -553,17 +501,16 @@ class _LiveSessionTracker:
             )
             capture_content = invocation.should_capture_content
             if capture_content:
-                self._ensure_context_extracted()
+                self._refresh_context()
             invocation.output_type = self.output_type
             if self.max_tokens is not None:
                 invocation.max_tokens = self.max_tokens
             if self.reasoning_level is not None:
                 invocation.reasoning_level = self.reasoning_level
 
-            input_transcript_deltas = self._pop_pending_input_transcript()
-            active_gen = _ActiveGeneration(
+            self._active_gen = _ActiveGeneration(
                 invocation=invocation,
-                input_transcript_deltas=input_transcript_deltas,
+                input_transcript_deltas=self._pop_pending_input_transcript(),
                 system_instruction=(
                     list(self.system_instruction) if capture_content else []
                 ),
@@ -571,7 +518,6 @@ class _LiveSessionTracker:
                     list(self.tool_definitions) if capture_content else []
                 ),
             )
-            self._active_gen = active_gen
         return self._active_gen
 
     def _populate_and_finish_generation(
@@ -740,25 +686,17 @@ class _LiveSessionTracker:
             and not has_tool_call
         ):
             if (
-                self._awaiting_post_tool_call_turn_complete
-                and (interaction_complete or is_generation_complete)
-                and not is_interrupted
-            ):
-                if interaction_complete:
-                    self._awaiting_post_tool_call_turn_complete = False
-                return
-            if (
-                self._awaiting_post_interrupted_turn_complete
+                self._awaiting_trailing_turn_complete
                 and interaction_complete
                 and not is_interrupted
             ):
-                self._awaiting_post_interrupted_turn_complete = False
+                self._awaiting_trailing_turn_complete = False
                 return
             if is_interrupted:
-                self._awaiting_post_tool_call_turn_complete = False
                 self._pop_pending_input_transcript()
-                if not interaction_complete:
-                    self._awaiting_post_interrupted_turn_complete = True
+                self._awaiting_trailing_turn_complete = (
+                    not interaction_complete
+                )
                 return
             if interaction_complete and (
                 provider_reason is not None or not is_generation_complete
@@ -831,37 +769,36 @@ class _LiveSessionTracker:
             if has_completion_signal:
                 active_gen.invocation.mark_end()
 
-        if has_tool_call and tool_call is not None:
-            if not self.uses_single_generation_tool_exchange:
-                if capture_content:
-                    tool_parts: list[MessagePart] = [
-                        ToolCallRequestPart(
-                            id=fc.id,
-                            name=fc.name or "",
-                            arguments=dict(fc.args)
-                            if fc.args is not None
-                            else {},
-                        )
-                        for fc in (tool_call.function_calls or [])
-                    ]
-                    active_gen.flush_current_turn_output_message(
-                        finish_reason=None
+        if (
+            has_tool_call
+            and tool_call is not None
+            and not self.uses_single_generation_tool_exchange
+        ):
+            if capture_content:
+                tool_parts: list[MessagePart] = [
+                    ToolCallRequestPart(
+                        id=fc.id,
+                        name=fc.name or "",
+                        arguments=dict(fc.args) if fc.args is not None else {},
                     )
-                    active_gen.completed_output_messages.append(
-                        OutputMessage(
-                            role="assistant",
-                            parts=tool_parts,
-                            finish_reason="tool_call",
-                        )
+                    for fc in (tool_call.function_calls or [])
+                ]
+                active_gen.flush_current_turn_output_message(
+                    finish_reason=None
+                )
+                active_gen.completed_output_messages.append(
+                    OutputMessage(
+                        role="assistant",
+                        parts=tool_parts,
+                        finish_reason="tool_call",
                     )
-                self._active_gen = None
-                self._awaiting_post_tool_call_turn_complete = (
-                    not interaction_complete
                 )
-                self._populate_and_finish_generation(
-                    active_gen, finish_reason="tool_call"
-                )
-                return
+            self._active_gen = None
+            self._awaiting_trailing_turn_complete = not interaction_complete
+            self._populate_and_finish_generation(
+                active_gen, finish_reason="tool_call"
+            )
+            return
 
         if interaction_complete:
             finish_reason = active_gen.turn_complete_reason or (
@@ -872,63 +809,43 @@ class _LiveSessionTracker:
                 active_gen, finish_reason=finish_reason
             )
 
-    def _fail_active_operations(self, exc: BaseException) -> None:
-        self.terminal_error = exc
-        self._stop_user_speech(error=exc)
-        if self._active_gen is not None:
-            active_gen = self._active_gen
-            self._active_gen = None
-            completed_reason = _completed_finish_reason(active_gen)
-            if completed_reason is not None:
-                self._populate_and_finish_generation(
-                    active_gen, finish_reason=completed_reason, error=None
-                )
-            else:
-                self._populate_and_finish_generation(
-                    active_gen, finish_reason="error", error=exc
-                )
-
-    def on_send_error(self, exc: BaseException) -> None:
-        if self._session_finalized:
+    def _close_active_operations(
+        self, error: BaseException | None = None
+    ) -> None:
+        if error is not None:
+            self.terminal_error = error
+        self._stop_user_speech(error=error)
+        if self._active_gen is None:
             return
-        self._fail_active_operations(exc)
-
-    def on_receive_error(self, exc: BaseException) -> None:
-        if self._session_finalized:
+        active_gen = self._active_gen
+        self._active_gen = None
+        completed_reason = _completed_finish_reason(active_gen)
+        if completed_reason is not None:
+            self._populate_and_finish_generation(
+                active_gen, finish_reason=completed_reason, error=None
+            )
             return
-        self._fail_active_operations(exc)
+        gen_error: Error | BaseException = (
+            error
+            if error is not None
+            else Error(
+                message="Session closed before generation completed",
+                type=ErrorTypeValues.OTHER.value,
+            )
+        )
+        self._populate_and_finish_generation(
+            active_gen, finish_reason="error", error=gen_error
+        )
 
-    def on_session_error(self, exc: BaseException) -> None:
-        self._fail_active_operations(exc)
-
-    def on_session_close(self) -> None:
-        self._stop_user_speech()
-        if self._active_gen is not None:
-            active_gen = self._active_gen
-            self._active_gen = None
-            completed_reason = _completed_finish_reason(active_gen)
-            if completed_reason is not None:
-                self._populate_and_finish_generation(
-                    active_gen, finish_reason=completed_reason, error=None
-                )
-            else:
-                self._populate_and_finish_generation(
-                    active_gen,
-                    finish_reason="error",
-                    error=Error(
-                        message="Session closed before generation completed",
-                        type=ErrorTypeValues.OTHER.value,
-                    ),
-                )
+    def on_error(self, exc: BaseException) -> None:
+        if not self._session_finalized:
+            self._close_active_operations(error=exc)
 
     def finalize_session(self, error: BaseException | None = None) -> None:
         if self._session_finalized:
             return
         self._session_finalized = True
-        if error is not None:
-            self.on_session_error(error)
-        else:
-            self.on_session_close()
+        self._close_active_operations(error=error)
         effective_error = error if error is not None else self.terminal_error
         self._telemetry_handler.emit_realtime_session_ended(
             self.provider,
@@ -942,147 +859,103 @@ class _LiveSessionTracker:
         )
 
 
-async def _run_send(
+def _wrap_send_method(
+    obj: object,
+    name: str,
     tracker: _LiveSessionTracker,
-    call_fn: Callable[[], object],
-    on_success: Callable[[], None] | None = None,
-) -> object:
-    try:
-        res = call_fn()
-        if inspect.isawaitable(res):
-            res = await res
-    except BaseException as exc:
-        if not isinstance(exc, (ValueError, TypeError)):
-            tracker.on_send_error(exc)
-        raise
-    if on_success is not None:
-        on_success()
-    return res
+    *,
+    ignore_validation_errors: bool = True,
+    on_success: Callable[[tuple[object, ...], Mapping[str, object]], None]
+    | None = None,
+) -> None:
+    orig = getattr(obj, name, None)
+    if not callable(orig):
+        return
+
+    @functools.wraps(orig)
+    async def wrapped(*args: object, **kwargs: object) -> object:
+        try:
+            res = orig(*args, **kwargs)
+            if inspect.isawaitable(res):
+                res = await res
+        except BaseException as exc:
+            if not (
+                ignore_validation_errors
+                and isinstance(exc, (ValueError, TypeError))
+            ):
+                tracker.on_error(exc)
+            raise
+        if on_success is not None:
+            on_success(args, kwargs)
+        return res
+
+    with contextlib.suppress(Exception):
+        setattr(obj, name, wrapped)
 
 
 def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
     """Wrap the methods of a live ``AsyncSession`` instance to record telemetry."""
-    orig_send_realtime_input = session.send_realtime_input
-    orig_send_client_content = session.send_client_content
-    orig_send_tool_response = session.send_tool_response
-    orig_send = getattr(session, "send", None)
-    orig_send_context_update = getattr(session, "send_context_update", None)
-    orig_close = getattr(session, "close", None)
-    orig_receive = session._receive
-
     ws: object = getattr(session, "_ws", None)
-    orig_ws_send = getattr(ws, "send", None) if ws is not None else None
-    if ws is not None and callable(orig_ws_send):
+    if ws is not None:
+        _wrap_send_method(ws, "send", tracker, ignore_validation_errors=False)
 
-        @functools.wraps(orig_ws_send)
-        async def wrapped_ws_send(*args: object, **kwargs: object) -> object:
-            try:
-                res = orig_ws_send(*args, **kwargs)
-                if inspect.isawaitable(res):
-                    res = await res
-                return res
-            except BaseException as exc:
-                tracker.on_send_error(exc)
-                raise
+    _wrap_send_method(
+        session,
+        "send_realtime_input",
+        tracker,
+        on_success=lambda _a, kw: tracker.on_send_realtime_input(kw),
+    )
+    _wrap_send_method(
+        session,
+        "send_client_content",
+        tracker,
+        on_success=lambda _a, _kw: tracker.on_send_client_content(),
+    )
+    _wrap_send_method(session, "send_tool_response", tracker)
+    _wrap_send_method(session, "send", tracker)
 
-        with contextlib.suppress(Exception):
-            setattr(ws, "send", wrapped_ws_send)
-
-    @functools.wraps(orig_send_realtime_input)
-    async def wrapped_send_realtime_input(
-        *args: object, **kwargs: object
-    ) -> None:
-        await _run_send(
+    orig_ctx = getattr(session, "send_context_update", None)
+    if callable(orig_ctx):
+        _wrap_send_method(
+            session,
+            "send_context_update",
             tracker,
-            lambda: orig_send_realtime_input(*args, **kwargs),  # pyright: ignore[reportArgumentType]
-            on_success=lambda: tracker.on_send_realtime_input(kwargs),
+            on_success=lambda args, kw: tracker.on_send_context_update(
+                system_instruction=cast(
+                    ContentUnion | ContentUnionDict | None,
+                    get_argument("system_instruction", orig_ctx, args, kw),
+                ),
+                tools=cast(
+                    ToolListUnion | ToolListUnionDict | None,
+                    get_argument("tools", orig_ctx, args, kw),
+                ),
+            ),
         )
 
-    @functools.wraps(orig_send_client_content)
-    async def wrapped_send_client_content(
-        *args: object, **kwargs: object
-    ) -> None:
-        await _run_send(
-            tracker,
-            lambda: orig_send_client_content(*args, **kwargs),  # pyright: ignore[reportArgumentType]
-            on_success=tracker.on_send_client_content,
-        )
-
-    @functools.wraps(orig_send_tool_response)
-    async def wrapped_send_tool_response(
-        *args: object, **kwargs: object
-    ) -> None:
-        await _run_send(
-            tracker,
-            lambda: orig_send_tool_response(*args, **kwargs),  # pyright: ignore[reportArgumentType]
-        )
+    orig_receive = session._receive
 
     @functools.wraps(orig_receive)
     async def wrapped_receive(
         *args: object, **kwargs: object
     ) -> LiveServerMessage:
         active_gen = tracker._active_gen
-        if active_gen is not None:
-            with active_gen.invocation.activate():
-                try:
-                    message = await orig_receive(*args, **kwargs)
-                except BaseException as exc:
-                    tracker.on_receive_error(exc)
-                    raise
-        else:
+        cm = (
+            active_gen.invocation.activate()
+            if active_gen is not None
+            else contextlib.nullcontext()
+        )
+        with cm:
             try:
                 message = await orig_receive(*args, **kwargs)
             except BaseException as exc:
-                tracker.on_receive_error(exc)
+                tracker.on_error(exc)
                 raise
         tracker.on_server_message(message)
         return message
 
-    setattr(session, "send_realtime_input", wrapped_send_realtime_input)
-    setattr(session, "send_client_content", wrapped_send_client_content)
-    setattr(session, "send_tool_response", wrapped_send_tool_response)
     setattr(session, "_receive", wrapped_receive)
 
-    if callable(orig_send):
-
-        @functools.wraps(orig_send)
-        async def wrapped_send(*args: object, **kwargs: object) -> object:
-            return await _run_send(
-                tracker,
-                lambda: orig_send(*args, **kwargs),
-            )
-
-        setattr(session, "send", wrapped_send)
-
-    if callable(orig_send_context_update):
-
-        @functools.wraps(orig_send_context_update)
-        async def wrapped_send_context_update(
-            *args: object, **kwargs: object
-        ) -> object:
-            sys_inst = cast(
-                ContentUnion | ContentUnionDict | None,
-                get_argument(
-                    "system_instruction",
-                    orig_send_context_update,
-                    args,
-                    kwargs,
-                ),
-            )
-            tools = cast(
-                ToolListUnion | ToolListUnionDict | None,
-                get_argument("tools", orig_send_context_update, args, kwargs),
-            )
-            return await _run_send(
-                tracker,
-                lambda: orig_send_context_update(*args, **kwargs),
-                on_success=lambda: tracker.on_send_context_update(
-                    system_instruction=sys_inst, tools=tools
-                ),
-            )
-
-        setattr(session, "send_context_update", wrapped_send_context_update)
-
+    orig_close = getattr(session, "close", None)
     if callable(orig_close):
 
         @functools.wraps(orig_close)
@@ -1125,7 +998,6 @@ async def _connect_context_manager(
     is_vertex = bool(getattr(api_client, "vertexai", False))
     caller_context = get_current()
 
-    session_started = False
     session_error: BaseException | None = None
     tracker: _LiveSessionTracker | None = None
     try:
@@ -1142,9 +1014,7 @@ async def _connect_context_manager(
                 server_port=server_port,
                 context=caller_context,
             )
-            session_started = True
             tracker = _LiveSessionTracker(
-                session=session,
                 telemetry_handler=telemetry_handler,
                 provider=provider,
                 is_vertex=is_vertex,
@@ -1159,11 +1029,9 @@ async def _connect_context_manager(
             yield session
     except BaseException as exc:
         session_error = exc
-        if tracker is not None:
-            tracker.finalize_session(error=exc)
         raise
     finally:
-        if session_started and tracker is not None:
+        if tracker is not None:
             tracker.finalize_session(error=session_error)
 
 
