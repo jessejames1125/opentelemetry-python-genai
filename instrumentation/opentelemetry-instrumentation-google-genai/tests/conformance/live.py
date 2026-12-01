@@ -73,15 +73,6 @@ def _part_types(messages: list[dict[str, Any]] | None) -> list[str]:
     ]
 
 
-def _blob_modalities(messages: list[dict[str, Any]] | None) -> list[str]:
-    return [
-        part["modality"]
-        for message in (messages or [])
-        for part in message["parts"]
-        if part["type"] == "blob"
-    ]
-
-
 def _get_weather(city: str) -> dict[str, Any]:
     """Get the current weather for a city."""
     return {"city": city, "temp_c": 20}
@@ -463,15 +454,9 @@ class LiveMultimodalAndToolsScenario(Scenario):
         assert _attr(gen25_1, "gen_ai.response.finish_reasons") == [
             "tool_call"
         ]
-        assert _part_types(_attr(gen25_1, "gen_ai.input.messages")) == [
-            "blob",
-            "blob",
-            "text",
-        ]
-        assert _blob_modalities(_attr(gen25_1, "gen_ai.input.messages")) == [
-            "image",
-            "video",
-        ]
+        # Client-side outbound inputs are omitted from gen_ai.input.messages
+        # until per-turn correlation IDs are available on the wire.
+        assert _attr(gen25_1, "gen_ai.input.messages") is None
         assert _part_types(_attr(gen25_1, "gen_ai.output.messages")) == [
             "tool_call"
         ]
@@ -479,27 +464,13 @@ class LiveMultimodalAndToolsScenario(Scenario):
         assert tools_defs[0]["name"] == "_get_weather"
 
         assert _attr(gen25_2, "gen_ai.response.finish_reasons") == ["stop"]
-        gen25_2_inputs = _attr(gen25_2, "gen_ai.input.messages")
-        assert _part_types(gen25_2_inputs) == [
-            "tool_call_response",
-            "blob",
-            "uri",
-        ]
-        tool_parts = gen25_2_inputs[0]["parts"]
-        assert tool_parts[0]["id"] == "call-1"
-        assert tool_parts[0]["response"] == {"temp_c": 20}
-        assert tool_parts[1]["modality"] == "image"
-        assert tool_parts[1]["mime_type"] == "image/png"
-        assert tool_parts[1]["content"] == b"\x89PNG\r\n"
-        assert tool_parts[2]["modality"] == "image"
-        assert tool_parts[2]["mime_type"] == "image/jpeg"
-        assert tool_parts[2]["uri"] == "https://example.com/radar.jpg"
+        assert _attr(gen25_2, "gen_ai.input.messages") is None
         assert _part_types(_attr(gen25_2, "gen_ai.output.messages")) == [
             "text"
         ]
 
         assert _attr(gen31, "gen_ai.response.finish_reasons") == ["stop"]
-        assert _part_types(_attr(gen31, "gen_ai.input.messages")) == ["text"]
+        assert _attr(gen31, "gen_ai.input.messages") is None
         assert _part_types(_attr(gen31, "gen_ai.output.messages")) == ["text"]
 
 

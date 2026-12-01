@@ -79,6 +79,13 @@ these spans are nested under the ``generate_content`` span.
 Only tool calls that the SDK executes are traced, if you disable the automatic function calling and instead
 do the function calling in your application, our instrumentation cannot trace them.
 
+For Gemini Live (``aio.live.connect``), client-side outbound inputs (``send_client_content``,
+``send_realtime_input``, ``send_tool_response``, and ``send``) are currently omitted from
+``gen_ai.input.messages`` on ``realtime_inference`` spans because the Gemini Live protocol does not
+expose per-turn or per-generation correlation IDs to reliably match outbound client sends to inbound
+server generations. When content capture and input audio transcription are enabled, server-reported
+``input_transcription`` is still captured in ``gen_ai.input.messages``.
+
 
 Enabling message content
 ************************
@@ -108,7 +115,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
 Truncating binary payloads (e.g. audio / image blobs)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Inline binary media (such as realtime PCM output audio or inline images) is only buffered and recorded when content capture is enabled, and is stored on ``BlobPart.content`` as raw ``bytes``. For Gemini Live (``aio.live.connect``), ``realtime_inference`` spans do not emit a ``gen_ai.client.inference.operation.details`` log event and the ``gen_ai.client.realtime_session.started`` / ``ended`` events carry no message payload, so Live message and audio content is recorded only in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode or when a ``CompletionHook`` is configured. Streamed input audio chunks are not buffered (user speech transcripts are recorded when input transcription is enabled); pending non-audio input media and streamed output audio are bounded in memory per turn so always-on sessions cannot grow memory unboundedly.
+Inline binary media (such as realtime PCM output audio or inline images) is only buffered and recorded when content capture is enabled, and is stored on ``BlobPart.content`` as raw ``bytes``. For Gemini Live (``aio.live.connect``), ``realtime_inference`` spans do not emit a ``gen_ai.client.inference.operation.details`` log event and the ``gen_ai.client.realtime_session.started`` / ``ended`` events carry no message payload, so Live message and audio content is recorded only in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode or when a ``CompletionHook`` is configured. Client-side outbound inputs are not buffered (server-reported user speech transcripts are recorded when input transcription is enabled); streamed output audio is bounded in memory per turn so always-on sessions cannot grow memory unboundedly.
 
 When content capture is enabled, ``BlobPart.content`` is passed to the OpenTelemetry SDK as raw ``bytes`` inside structured ``AnyValue`` maps/lists on both spans and log events. You can cap the size of each binary payload (and string field) without corrupting the surrounding message structure by configuring ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` / ``SpanLimits(max_span_attribute_length=...)``, or ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` / ``LoggerProvider(log_record_limits=LogRecordLimits(max_log_record_attribute_length=...))``.
 
