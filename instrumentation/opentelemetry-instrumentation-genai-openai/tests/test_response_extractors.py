@@ -1120,6 +1120,69 @@ def test_extract_output_messages_maps_server_tools(
     assert part.server_tool_call == expected_payload
 
 
+def _statusless_reasoning_response(status, incomplete_details=None):
+    # The Responses API omits "status" on reasoning output items.
+    return _make_response(
+        status=status,
+        incomplete_details=incomplete_details,
+        output=[
+            {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Thought step"}],
+            },
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": "Done", "annotations": []}
+                ],
+            },
+        ],
+    )
+
+
+def test_extract_output_messages_records_statusless_reasoning(loaded_module):
+    response = _statusless_reasoning_response("completed")
+
+    messages = loaded_module.get_output_messages_from_response(response)
+
+    reasoning = [
+        part
+        for message in messages
+        for part in message.parts
+        if part.type == "reasoning"
+    ]
+    assert [part.content for part in reasoning] == ["Thought step"]
+
+
+@pytest.mark.parametrize(
+    ("status", "incomplete_details", "expected"),
+    [
+        ("completed", None, "stop"),
+        ("incomplete", None, "incomplete"),
+        ("incomplete", {"reason": "max_output_tokens"}, "length"),
+        ("failed", None, "error"),
+        ("in_progress", None, None),
+    ],
+)
+def test_extract_output_messages_statusless_reasoning_finish_reason(
+    loaded_module, status, incomplete_details, expected
+):
+    response = _statusless_reasoning_response(status, incomplete_details)
+
+    messages = loaded_module.get_output_messages_from_response(response)
+
+    finish_reasons = [
+        message.finish_reason
+        for message in messages
+        if any(part.type == "reasoning" for part in message.parts)
+    ]
+    assert finish_reasons == ([] if expected is None else [expected])
+
+
 @pytest.mark.parametrize(
     ("item", "expected_id", "expected_payload"),
     [

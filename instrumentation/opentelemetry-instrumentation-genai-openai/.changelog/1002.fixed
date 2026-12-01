@@ -1,0 +1,1 @@
+Record reasoning output items that arrive without a `status` on Responses API results, taking the finish reason from the response.
